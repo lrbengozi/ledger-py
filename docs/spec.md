@@ -46,6 +46,7 @@ Out of scope (map): auth, real rails, FX and non-USD, other rails, account closi
 | `LEDGER_BACKEND_NAME` | `ledger-py` (default) \| `ledger-py-rust` | reported by `/info`; the ledger-py-rust image sets it _(decided in spec)_ |
 | `LEDGER_PROFILE` | `demo` \| `golden` \| `bench` | clock and simulator mode (§6.4) |
 | `LEDGER_CORS_ORIGINS` | comma-separated origins, default `http://localhost:5173` | §13 |
+| `LEDGER_CARD_FINGERPRINT_KEY`, `LEDGER_CARD_FINGERPRINT_KEY_ID` | ≥ 32-byte hex key and its id | §13; required, the app refuses to start without them. The `golden` profile uses the published test key `golden-v1` (`contracts/events/examples/samples.json`); demo and bench set a dev key in compose's `.env`. |
 | `LEDGER_DSN`, `LEDGER_POOL_SIZE` (default 10 per process) | | |
 | `OTEL_SDK_DISABLED` | `true` in measured bench runs | §15 |
 
@@ -130,6 +131,7 @@ Every command runs in **one short Postgres transaction**. It appends to every st
 - **Derived values stored at request** (ADR 0002):
   - `TransferRequested`: `fee`, `fee_schedule_version`, `fee_rule`, `business_date` (the America/New_York date of `occurred_at`) and `expected_submission_at` (§6.2). `fee_rule` is required _(decided in spec)_; #4 asked for the rule to be stored.
   - `HoldPlaced`: `amount` (amount + fee), `transfer_amount` and `limit_date`.
+  - The card beneficiary: `card_last4`, `card_fingerprint` (HMAC-SHA256 of the number's ASCII digits) and `card_fingerprint_key_id`. The full number is dropped before anything is written (§13).
 - **Envelope metadata** _(decided in spec)_:
   - `correlation_id`: a UUIDv7 from the `IdGenerator`, one per API command and one per simulator transition.
   - `causation_id`: `null` for API commands. For a simulator transition, the `event_id` of the transfer-stream event it follows from (`TransferRequested` → submission, `TransferSubmitted` → settlement or rejection, `TransferSettled` → return).
@@ -166,7 +168,7 @@ Every transition has a **due time**, computed on the command side and **stored o
 - **Business dates:** weekdays in America/New_York minus `holidays.json` (#13).
 - **Scripted outcomes** from the beneficiary (#3):
   - ACH account number ending `0003` → returned R03; ending `0004` → returned R04; ending `9999` → rejected.
-  - Card number ending `0002` → rejected.
+  - Card ending `0002` → rejected. The simulator reads `card_last4`, which is all it needs.
   - Anything else settles.
 - A rejection's `TransferRejected.reason` is always `rail_rejected`, the only v1 value _(decided in spec)_.
 
@@ -212,7 +214,7 @@ The clock is stored in Postgres (a one-row `app_clock` table, read per command),
 ## 9. Idempotency (#7)
 
 - Required on every state-changing `POST`, admin included; missing → 400 `idempotency-key-missing`. Exempt: the fee quote and `GET`s. A key is 1–255 printable ASCII.
-- Scope `(method, route template, key)`. Fingerprint: SHA-256 of JCS(`{path_params, body}`).
+- Scope `(method, route template, key)`. Fingerprint: SHA-256 of JCS(`{path_params, body}`), where a card `card_number` in the body is **first replaced by its HMAC fingerprint**. A plain SHA-256 over a body containing a card number could be brute-forced back to the number, because card numbers have little entropy. A retry with the same card still produces the same request fingerprint.
 - Same key with a different fingerprint → 422 `idempotency-key-reused`.
 - `idempotency_keys` (scope, key, fingerprint, response status, response body, `Location`, created_at) is inserted **in the command's transaction**. Business rejections write the row and no events.
 - A concurrent duplicate blocks on the unique index with `lock_timeout = 2s`. When the first transaction commits, the duplicate replays its response. On timeout → 409 `idempotency-key-in-flight` with `Retry-After: 1`.
@@ -261,7 +263,7 @@ Money columns are `bigint` cents. Balances are reported on the account's normal 
 | `internal_balances` | `account_code` | `class` (`asset`\|`liability`\|`income`), `currency`, `balance` | every posting to an internal account. All 5 rows always exist: the live table is seeded by a migration, and every engine's reducer starts from the 5 rows at 0 |
 | `holds` | `transfer_id` | `account_id`, `amount`, `transfer_amount`, `limit_date`, `placed_at`, `released_at` (null while active), `release_reason` (`submitted`\|`cancelled`\|null) | `HoldPlaced`, `HoldReleased`, `AccountDebited` |
 | `daily_usage` | (`account_id`, `limit_date`) | `used` | `HoldPlaced` (+`transfer_amount`), `HoldReleased` (− the hold's `transfer_amount`), `AccountCredited{rejection}` (− entry amount at its `limit_date`) |
-| `transfers` | `transfer_id` | `account_id`, `rail`, `amount`, `fee`, `fee_schedule_version`, `beneficiary` (jsonb, card reduced to `card_last4`), `status`, `requested_at`, `business_date`, `expected_submission_at`, `expected_settlement_at`, `rejection_reason`, `return_code`, `updated_at` | every transfer-stream event |
+| `transfers` | `transfer_id` | `account_id`, `rail`, `amount`, `fee`, `fee_schedule_version`, `beneficiary` (jsonb, copied from the event: ACH fields, or card `card_last4` + fingerprint + key id), `status`, `requested_at`, `business_date`, `expected_submission_at`, `expected_settlement_at`, `rejection_reason`, `return_code`, `updated_at` | every transfer-stream event |
 | `transfer_status_history` | (`transfer_id`, `seq`) | `status`, `at` (the event's `occurred_at`) | every transfer-stream event; `seq` starts at 1 |
 
 - Timestamps come only from event `occurred_at` and payload fields, never from a clock (ADR 0002).
@@ -351,7 +353,13 @@ class ReplayEngine(Protocol):
 
   `clock-regression` and `rebuild-in-progress` were added _(decided in spec)_.
 - **Pagination:** keyset with an opaque cursor; `limit` defaults to 50, max 200. The response is `{data, next_cursor}`, newest first by (`requested_at`/`opened_at`, id) descending.
-- **Card numbers** are stored in full on events (fictional data) and shown only as `card_last4` in responses and projections _(decided in spec)_.
+- **Card numbers are never stored** (decided by the user). A full card number exists only in the request's memory:
+  - it is validated, its last 4 digits are taken, and it is fingerprinted with HMAC-SHA256 under the current key;
+  - then it is discarded.
+  - Events, projections, `idempotency_keys` (fingerprint and stored response), logs and OTel spans never contain it. Spans record no request bodies, and the `validation-failed` messages never echo the number.
+  - Responses show `card_last4` only; the fingerprint is not exposed in the API.
+  - **Why:** events are immutable and can't be scrubbed, so a number written once would stay forever.
+  - **Key rotation:** a new key gets a new id, and old events keep their old fingerprints and id. Fingerprints are compared only under the same key id.
 - **CORS** (decided by the user): FastAPI `CORSMiddleware`.
   - Allows the origins in `LEDGER_CORS_ORIGINS` and the `Idempotency-Key` and `Content-Type` request headers.
   - Exposes `Idempotent-Replayed`, `Location` and `Retry-After`.
@@ -370,7 +378,7 @@ class ReplayEngine(Protocol):
 ## 15. Observability (#27)
 
 - FastAPI and psycopg OpenTelemetry auto-instrumentation: one server span per request with DB child spans.
-- One manual span, `command.<Name>`, around each command transaction.
+- One manual span, `command.<Name>`, around each command transaction. No span, metric or log records request or response bodies (§13).
 - One histogram, `ledger.rebuild.duration` (seconds), with attributes `engine` (`python`|`rust`), `projections` and `events`. It is recorded from `RebuildMetrics`.
 - OTLP export to the `otel-collector` in compose, which writes JSON files. No dashboards.
 - Measured bench runs set `OTEL_SDK_DISABLED=true`. The Rust engine emits no OTel.
@@ -414,7 +422,7 @@ The map left these open. The user decided some of them and delegated the rest to
 | OQ-S10 | New code 409 `clock-regression`, stored | spec |
 | OQ-S11 | Deposits use the `ACH_STANDARD` amount limits | spec |
 | OQ-S12 | A separate worker process; one rebuild at a time via an advisory lock; a second request → 409 (ADR 0006) | user |
-| OQ-S13 | Full card numbers on events; `card_last4` in responses and projections | spec |
+| OQ-S13 | **Revised:** card numbers are never stored anywhere; events hold `card_last4` + an HMAC-SHA256 `card_fingerprint` + `card_fingerprint_key_id`; the idempotency fingerprint is computed over the body with the card number replaced by its HMAC; responses show `card_last4` only. (The first decision stored full numbers; the user overruled it for data protection.) | user |
 | OQ-S14 | CORS from `LEDGER_CORS_ORIGINS`, exposing `Idempotent-Replayed`, `Location`, `Retry-After` | user |
 | OQ-S15 | Live projectors keep running (idle) during bench rebuilds | spec |
 | OQ-S16 | Projectors: 100 ms idle sleep, batches of 1,000; idempotency purge every 10 min | spec |
